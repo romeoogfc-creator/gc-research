@@ -150,7 +150,7 @@ TOP_OI50 = set()                       # 1.84: today's top 50 by open interest (
 LARGE_CAPS = set()                     # the top 100 of the wide universe by dollar volume (filled when data loads)
 STRATEGY_ID = "TR-GC-Equities-LS-15" if STOCKS else "TR-GC-Crypto-LS-15"
 BENCH = "SPY" if STOCKS else "BTC"      # market filter for bear shorts + buy & hold comparison
-ENGINE_VERSION = "GC-PAPER-1.87"
+ENGINE_VERSION = "GC-PAPER-1.88"
 MODE = os.getenv("MODE", "paper").strip().lower()
 # "730" = the last 730 days. "730-365" = from 730 days ago up to 365 days ago (a hold-out check on the older year).
 _BD = (os.getenv("BACKTEST_DAYS", "365") or "365").replace(" ", "")
@@ -2341,6 +2341,8 @@ def render_email(title, subtitle, books, day_logs, skips, prices, btc_curve, reg
 
 def send_email(subject, html, text, chart_path):
     sender, password, to = os.getenv("SENDER_EMAIL"), os.getenv("SENDER_PASSWORD"), os.getenv("RECEIVER_EMAIL")
+    # 1.88: stray spaces / line breaks pasted into a secret are removed (Google shows app passwords as 4 groups of 4 letters)
+    sender, to, password = (sender or "").strip(), (to or "").strip(), "".join((password or "").split())
     if not (sender and password and to):
         print("[WARN] Email credentials missing; report printed only.\n" + text, flush=True)
         return
@@ -2356,10 +2358,22 @@ def send_email(subject, html, text, chart_path):
         img.add_header("Content-ID", "<gcchart>")
         img.add_header("Content-Disposition", "inline", filename="gc_chart.png")
         msg.attach(img)
-    with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20) as s:
-        s.login(sender, password)
-        s.sendmail(sender, to, msg.as_string())
-    print(f"Email sent: {subject}", flush=True)
+    last = None
+    for attempt in range(3):                                   # 1.88: Gmail sometimes drops the first login from a new server
+        try:
+            with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as s:
+                s.login(sender, password)
+                s.sendmail(sender, to, msg.as_string())
+            print(f"Email sent: {subject}", flush=True)
+            return
+        except Exception as e:
+            last = e
+            print(f"[WARN] email attempt {attempt + 1}/3 failed: {type(e).__name__}: {e}", flush=True)
+            time.sleep(5 * (attempt + 1))
+    if os.getenv("EMAIL_OPTIONAL", "").lower() in ("1", "true", "yes"):       # research repo only: keep the results in the log instead of failing
+        print(f"[WARN] email NOT sent ({last}); the report follows.\n{subject}\n{text}", flush=True)
+        return
+    raise last
 
 
 NOTES = ([
