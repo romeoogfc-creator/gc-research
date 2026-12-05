@@ -74,6 +74,7 @@ jobs:
       - name: Run LS-15 Paper Trader
         env:
           PYTHONUNBUFFERED: "1"
+          EMAIL_OPTIONAL: "1"       # research only: if the email fails, the report is printed in the log instead of failing the run
           MODE: ${{ github.event.inputs.mode || 'paper' }}
           BACKTEST_DAYS: ${{ github.event.inputs.backtest_days || '365' }}
           # Only backtest / robust use it: the daily paper books keep the balance they started with.
