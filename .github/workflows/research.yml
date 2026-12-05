@@ -1,0 +1,94 @@
+name: GC-Research (manual tests only)
+
+on:
+  workflow_dispatch:
+    inputs:
+      market:
+        description: "crypto = Hyperliquid coins | stocks = ~100 large US stocks | stocks_wide = up to 1000 US stocks picked by liquidity | crypto_all = every Hyperliquid coin (backtest / robust only)"
+        required: true
+        default: crypto
+        type: choice
+        options: [crypto, crypto_all, stocks, stocks_wide]
+      mode:
+        description: "paper = update the paper books (daily) | backtest = replay history | robust = stability check (same history, shuffled coin order) | ross = old Ross scalper on several candle sizes | rotation = stock momentum + SPY trend test (market stocks_wide)"
+        required: true
+        default: paper
+        type: choice
+        options: [paper, backtest, robust, ross, rotation]
+      backtest_days:
+        description: "Backtest length in days"
+        required: false
+        default: "365"
+      start_nav:
+        description: "Backtest starting balance per book in USD (e.g. 111 = your real account)"
+        required: false
+        default: "1000"
+      robust_runs:
+        description: "robust only: how many coin orders to try"
+        required: false
+        default: "20"
+      robust_books:
+        description: "robust only: books to check (comma separated)"
+        required: false
+        default: "V,Y,Z,Z3,YZ"
+      timeframes:
+        description: "ross only: candle sizes to test (comma separated)"
+        required: false
+        default: "5m,15m,30m,1h,4h"
+      long_only:
+        description: "auto = stocks under $2,000 are long-only at 1x (Alpaca rule) | true | false"
+        required: false
+        default: "auto"
+
+permissions:
+  contents: read             # research only: nothing is ever committed or pushed from here
+
+concurrency:
+  group: gc-paper-trader
+  cancel-in-progress: false
+
+jobs:
+  run-gc-paper:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330  # 730-day backtests download candles (~10 min) + funding history (~20 min); crypto_all ~2x longer
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          # Always start from the LATEST main (newest gc_paper_state.json). A run queued behind another one would
+          # otherwise start from the older commit and process (and email) the same candle a second time.
+          ref: main
+          token: ${{ secrets.GITHUB_TOKEN }}
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt matplotlib==3.11.2
+
+      - name: Run LS-15 Paper Trader
+        env:
+          PYTHONUNBUFFERED: "1"
+          MODE: ${{ github.event.inputs.mode || 'paper' }}
+          BACKTEST_DAYS: ${{ github.event.inputs.backtest_days || '365' }}
+          # Only backtest / robust use it: the daily paper books keep the balance they started with.
+          START_NAV: ${{ (github.event.inputs.mode != 'paper' && github.event.inputs.start_nav) || '1000' }}
+          ROBUST_RUNS: ${{ github.event.inputs.robust_runs || '20' }}
+          ROBUST_BOOKS: ${{ github.event.inputs.robust_books || 'V,Y,Z,Z3,YZ' }}
+          MARKET: ${{ github.event.inputs.market || 'crypto' }}
+          LONG_ONLY: ${{ github.event.inputs.long_only || 'auto' }}
+          ROSS_TIMEFRAMES: ${{ github.event.inputs.timeframes || '5m,15m,30m,1h,4h' }}
+          # Stocks mode reads Alpaca market data only (the paper account's keys; no orders are ever sent from here).
+          APAL_API_KEY_ID: ${{ secrets.APAL_API_KEY_ID }}
+          APAL_SECRET_KEY: ${{ secrets.APAL_SECRET_KEY }}
+          # Paper only: no Hyperliquid keys are passed to this job at all.
+          SENDER_EMAIL: ${{ secrets.SENDER_EMAIL }}
+          SENDER_PASSWORD: ${{ secrets.SENDER_PASSWORD }}
+          RECEIVER_EMAIL: ${{ secrets.RECEIVER_EMAIL }}
+        run: |
+          python gc_paper.py
