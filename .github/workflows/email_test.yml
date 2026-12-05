@@ -1,0 +1,50 @@
+name: Email test (20 seconds)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  email-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Try to send one test email
+        env:
+          SENDER_EMAIL: ${{ secrets.SENDER_EMAIL }}
+          SENDER_PASSWORD: ${{ secrets.SENDER_PASSWORD }}
+          RECEIVER_EMAIL: ${{ secrets.RECEIVER_EMAIL }}
+        run: |
+          python3 - <<'PY'
+          import os, smtplib, ssl
+          from email.mime.text import MIMEText
+          sender = (os.getenv("SENDER_EMAIL") or "").strip()
+          to = (os.getenv("RECEIVER_EMAIL") or "").strip()
+          raw = os.getenv("SENDER_PASSWORD") or ""
+          pw = "".join(raw.split())
+          print(f"sender set: {bool(sender)} ({sender.split('@')[-1] if '@' in sender else 'NO @ SIGN'}) | receiver set: {bool(to)}")
+          print(f"password: raw length {len(raw)}, after removing spaces/newlines {len(pw)} (a Google app password is 16), "
+                f"only a-z letters: {pw.isalpha() and pw.islower()}, ascii: {pw.isascii()}")
+          msg = MIMEText("If you can read this, the email settings in this repo work.")
+          msg["Subject"], msg["From"], msg["To"] = "gc-research email test", sender, to
+          def attempt(name, fn):
+              try:
+                  fn()
+                  print(f"{name}: OK, test email sent")
+                  return True
+              except Exception as e:
+                  print(f"{name}: FAILED - {type(e).__name__}: {str(e)[:200]}")
+                  return False
+          def ssl465():
+              with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as s:
+                  s.login(sender, pw); s.sendmail(sender, to, msg.as_string())
+          def starttls587():
+              with smtplib.SMTP("smtp.gmail.com", 587, timeout=30) as s:
+                  s.starttls(context=ssl.create_default_context()); s.login(sender, pw); s.sendmail(sender, to, msg.as_string())
+          ok = attempt("port 465 (SSL)", ssl465)
+          if not ok:
+              ok = attempt("port 587 (STARTTLS)", starttls587)
+          raise SystemExit(0 if ok else 1)
+          PY
