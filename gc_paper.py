@@ -150,7 +150,7 @@ TOP_OI50 = set()                       # 1.84: today's top 50 by open interest (
 LARGE_CAPS = set()                     # the top 100 of the wide universe by dollar volume (filled when data loads)
 STRATEGY_ID = "TR-GC-Equities-LS-15" if STOCKS else "TR-GC-Crypto-LS-15"
 BENCH = "SPY" if STOCKS else "BTC"      # market filter for bear shorts + buy & hold comparison
-ENGINE_VERSION = "GC-PAPER-1.89"
+ENGINE_VERSION = "GC-PAPER-1.90"
 MODE = os.getenv("MODE", "paper").strip().lower()
 # "730" = the last 730 days. "730-365" = from 730 days ago up to 365 days ago (a hold-out check on the older year).
 _BD = (os.getenv("BACKTEST_DAYS", "365") or "365").replace(" ", "")
@@ -352,6 +352,10 @@ BOOKS = [
     ("SM5", "Small account: live rules, max 5 slots, $11.50 floor (what runs live now)", "adaptive", False),
     ("SM9", "Small account: live rules, max 9 slots, $11.50 floor (135% cap limits it to about 7)", "adaptive", False),
     ("SM9N", "Control: live rules, 9 slots, NO floor (15% slots fall under the $10 minimum order)", "adaptive", False),
+    # 1.90 SMALL-ACCOUNT EARLIER BREAK-EVEN TEST: SM9 (live rules, break-even step at +15%) with the free-short break-even step starting earlier
+    ("SM9B8", "SM9, but a free short's stop moves to +0.5% once it has been +8% (live: +15%)", "adaptive", False),
+    ("SM9B10", "SM9, but a free short's stop moves to +0.5% once it has been +10%", "adaptive", False),
+    ("SM9B12", "SM9, but a free short's stop moves to +0.5% once it has been +12%", "adaptive", False),
     ("F25SL10", "F25BE15 + ramp: the free-short stop slides from -4% towards +0.5% as the peak climbs, reaching +0.5% at a +10.5% peak (10-point leash)", "adaptive", False),
     ("F25SL12", "F25BE15 + ramp: the free-short stop slides from -4% towards +0.5% as the peak climbs, reaching +0.5% at a +12.5% peak (12-point leash)", "adaptive", False),
     ("F25FX1", "F25BE15 + crowded-short exit: a short up +5% or more closes when its coin's funding the day before was -0.002%/h or lower (shorts paying)", "adaptive", False),
@@ -638,6 +642,8 @@ BOOK_OPTIONS["F25LK"] = {**BOOK_OPTIONS["F25BE15"], "short_long_format": True, "
 # 1.89 small-account slot test (see the catalog): same rules as the live book, N slots, $11.50 floor, 135% cap
 BOOK_OPTIONS.update({f"SM{n}": {**BOOK_OPTIONS["F25BE15"], "max_pos": n, "slot_size": 0.15, "gross_cap": 1.35, "pos_floor": 11.5} for n in (2, 3, 5, 9)})
 BOOK_OPTIONS["SM9N"] = {**BOOK_OPTIONS["F25BE15"], "max_pos": 9, "slot_size": 0.15, "gross_cap": 1.35}
+# 1.90: SM9 with the free-short break-even step starting at +8 / +10 / +12% instead of +15%
+BOOK_OPTIONS.update({f"SM9B{n}": {**BOOK_OPTIONS["SM9"], "free_be": {"start": n / 100, "lock": 0.005}} for n in (8, 10, 12)})
 # 1.83: after BIGTIME (peak +16.6%, closed -0.92% when the stop slipped). BL = the +15% step moves the stop to +3% / +5% instead of +0.5%.
 # SB15 = bank half at +15% on top of the live break-even step. Add "@1" to any code in robust_books (e.g. F25BE15@1) to charge 1% slippage on every stop fill.
 BOOK_OPTIONS.update({f"F25BL{n}": {**BOOK_OPTIONS["F25BE15"], "free_be": {"start": 0.15, "lock": n / 100}} for n in (3, 5)})
