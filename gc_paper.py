@@ -150,7 +150,7 @@ TOP_OI50 = set()                       # 1.84: today's top 50 by open interest (
 LARGE_CAPS = set()                     # the top 100 of the wide universe by dollar volume (filled when data loads)
 STRATEGY_ID = "TR-GC-Equities-LS-15" if STOCKS else "TR-GC-Crypto-LS-15"
 BENCH = "SPY" if STOCKS else "BTC"      # market filter for bear shorts + buy & hold comparison
-ENGINE_VERSION = "GC-PAPER-1.93"
+ENGINE_VERSION = "GC-PAPER-1.94"
 MODE = os.getenv("MODE", "paper").strip().lower()
 # "730" = the last 730 days. "730-365" = from 730 days ago up to 365 days ago (a hold-out check on the older year).
 _BD = (os.getenv("BACKTEST_DAYS", "365") or "365").replace(" ", "")
@@ -375,6 +375,14 @@ BOOKS = [
     ("L16Q15", "L16 + quick break-even: any position that has been +1.5% gets its stop at +0.2%", "adaptive", False),
     ("L16Q2", "L16 + quick break-even: any position that has been +2% gets its stop at +0.2% (the proposed 1.17.0)", "adaptive", False),
     ("L16Q25", "L16 + quick break-even: any position that has been +2.5% gets its stop at +0.2%", "adaptive", False),
+    # 1.94 SIGN-BASED EXITS (2026-12-15): fixed early locks lost badly (L16 +8% vs SM9 +47%). These leave SM9 alone and only close a FREE short
+    # (strong BTC downtrend) when a sign says the slide is over. Run with backtest_days 200, start_nav 59.
+    ("SM9T5", "SM9 + trend break: a free short that has been +8% closes when the daily close is back above its 5-day average", "adaptive", False),
+    ("SM9T3", "SM9 + trend break: same, 3-day average (faster neighbour of T5)", "adaptive", False),
+    ("SM9M2", "SM9 + momentum turn: a free short that has been +8% closes after 2 higher daily closes in a row", "adaptive", False),
+    ("SM9BR", "SM9 + BTC bounce guard: while BTC's last close is above the day before's high, free shorts up +10% keep 80% of the peak", "adaptive", False),
+    ("SM9W15", "SM9 + wide trail: from a +15% peak a free short keeps 50% of its peak gain", "adaptive", False),
+    ("SM9SQ", "SM9 + volume spike: a free short that has been +5% closes on a 1h green candle of +2% on 2x volume closing near its high", "adaptive", False),
     ("F25SL10", "F25BE15 + ramp: the free-short stop slides from -4% towards +0.5% as the peak climbs, reaching +0.5% at a +10.5% peak (10-point leash)", "adaptive", False),
     ("F25SL12", "F25BE15 + ramp: the free-short stop slides from -4% towards +0.5% as the peak climbs, reaching +0.5% at a +12.5% peak (12-point leash)", "adaptive", False),
     ("F25FX1", "F25BE15 + crowded-short exit: a short up +5% or more closes when its coin's funding the day before was -0.002%/h or lower (shorts paying)", "adaptive", False),
@@ -675,6 +683,12 @@ BOOK_OPTIONS.update({f"SM9K{k}": {**BOOK_OPTIONS["SM9"], "free_keep": {"start": 
 BOOK_OPTIONS["SM9K5"] = {**BOOK_OPTIONS["SM9"], "free_keep": {"start": 0.05, "keep": 0.30}}
 # 1.93: L16 = live 1.16.0; L16Q* = + quick break-even on every position
 BOOK_OPTIONS["L16"] = {**BOOK_OPTIONS["SM9"], "free_lock_tiers": True}
+BOOK_OPTIONS["SM9T5"] = {**BOOK_OPTIONS["SM9"], "trend_exit": {"after": 0.08, "n": 5}}
+BOOK_OPTIONS["SM9T3"] = {**BOOK_OPTIONS["SM9"], "trend_exit": {"after": 0.08, "n": 3}}
+BOOK_OPTIONS["SM9M2"] = {**BOOK_OPTIONS["SM9"], "mom_exit": {"after": 0.08, "days": 2}}
+BOOK_OPTIONS["SM9BR"] = {**BOOK_OPTIONS["SM9"], "relief_guard": {"start": 0.10, "keep": 0.80}}
+BOOK_OPTIONS["SM9W15"] = {**BOOK_OPTIONS["SM9"], "free_keep": {"start": 0.15, "keep": 0.50}}
+BOOK_OPTIONS["SM9SQ"] = {**BOOK_OPTIONS["SM9"], "sqz_exit": {"after_gain": 0.05, "close_in_top": 0.3, "vol_mult": 2.0, "rise": 0.02}}
 BOOK_OPTIONS.update({f"L16Q{c}": {**BOOK_OPTIONS["L16"], "quick_be": {"start": v, "lock": 0.002}} for c, v in (("15", 0.015), ("2", 0.02), ("25", 0.025))})
 # 1.83: after BIGTIME (peak +16.6%, closed -0.92% when the stop slipped). BL = the +15% step moves the stop to +3% / +5% instead of +0.5%.
 # SB15 = bank half at +15% on top of the live break-even step. Add "@1" to any code in robust_books (e.g. F25BE15@1) to charge 1% slippage on every stop fill.
@@ -1268,6 +1282,27 @@ def smart_cut(book, p, b):
             and rng > 0 and (b["c"] - b["l"]) <= sc["close_in_bottom"] * rng)
 
 
+def sign_exit(book, p, b):
+    """1.94: daily-close signs that a FREE short's slide is over (only after it has been up `after` at its best). Returns the reason or None."""
+    if p["side"] != "SHORT" or not free_floor(book, p) or p.get("opened") == b.get("date"):
+        return None
+    peak = 1 - p["peak_px"] / p["entry"]
+    te, me = book.get("trend_exit"), book.get("mom_exit")
+    if te and peak >= te["after"]:
+        closes, x = [], b
+        while x is not None and len(closes) < te["n"]:
+            closes.append(x["c"]); x = x.get("_prev")
+        if len(closes) == te["n"] and b["c"] > sum(closes) / te["n"]:
+            return f"📈 Trend break (close above its {te['n']}-day average after a +{peak * 100:.0f}% peak)"
+    if me and peak >= me["after"]:
+        chain, x = [], b
+        while x is not None and len(chain) < me["days"] + 1:
+            chain.append(x["c"]); x = x.get("_prev")
+        if len(chain) == me["days"] + 1 and all(chain[i] > chain[i + 1] for i in range(me["days"])):
+            return f"📈 Momentum turn ({me['days']} higher closes in a row after a +{peak * 100:.0f}% peak)"
+    return None
+
+
 def squeeze_hit(book, p, k):
     """1.80 SQ books: a short that has been up `after_gain` and is in profit at this hourly candle's close, where the candle is green, rose at least
     `rise` open-to-close, closes in the top `close_in_top` of its range and traded `vol_mult` x the recent average volume (a squeeze against the short)."""
@@ -1740,6 +1775,9 @@ def step_day(book, day, data, ranked, btc_down, drift_exits, log, skips, data4h=
             exited.add(c)
         elif b["c"] <= SHORT_TP_RATIO * p["entry"]:
             close_position(book, c, b["c"], day, "Take profit (-35%)", log)
+            exited.add(c)
+        elif sign_exit(book, p, b):
+            close_position(book, c, b["c"], day, sign_exit(book, p, b), log)
             exited.add(c)
         elif fund_exit_hit(book, p, b, day, c) is not None:
             fr = fund_exit_hit(book, p, b, day, c)
