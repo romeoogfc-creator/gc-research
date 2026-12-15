@@ -150,7 +150,7 @@ TOP_OI50 = set()                       # 1.84: today's top 50 by open interest (
 LARGE_CAPS = set()                     # the top 100 of the wide universe by dollar volume (filled when data loads)
 STRATEGY_ID = "TR-GC-Equities-LS-15" if STOCKS else "TR-GC-Crypto-LS-15"
 BENCH = "SPY" if STOCKS else "BTC"      # market filter for bear shorts + buy & hold comparison
-ENGINE_VERSION = "GC-PAPER-1.91"
+ENGINE_VERSION = "GC-PAPER-1.93"
 MODE = os.getenv("MODE", "paper").strip().lower()
 # "730" = the last 730 days. "730-365" = from 730 days ago up to 365 days ago (a hold-out check on the older year).
 _BD = (os.getenv("BACKTEST_DAYS", "365") or "365").replace(" ", "")
@@ -362,6 +362,19 @@ BOOKS = [
     ("SM9X2", "SM9B12 + volume fade on free shorts: after +3%, 6 quiet hourly candles (volume under half the average) close it", "adaptive", False),
     ("SM9X3", "SM9B12 + both the squeeze exit and the volume fade on free shorts", "adaptive", False),
     ("SM9X4", "SM9 (+15% break-even) + volume fade on free shorts only (isolates the fade)", "adaptive", False),
+    # 1.92 KEEP-THE-PROFIT TEST (2026-12-15, after STRK +8.2/+11.3%, ALGO +3.2%, VVV +3.4% peaks all closed at -4%): protect free shorts sooner.
+    ("SM9B5", "SM9, but a free short's stop moves to +0.5% once it has been +5% (live: +15%)", "adaptive", False),
+    ("SM9B6", "SM9, but a free short's stop moves to +0.5% once it has been +6%", "adaptive", False),
+    ("SM9K30", "SM9 + light lock: from a +8% peak a free short keeps 30% of its peak gain (peak +11% -> stop at +3.3%)", "adaptive", False),
+    ("SM9K40", "SM9 + light lock: from a +8% peak a free short keeps 40% of its peak gain", "adaptive", False),
+    ("SM9K50", "SM9 + light lock: from a +8% peak a free short keeps 50% of its peak gain", "adaptive", False),
+    ("SM9K5", "SM9 + light lock: from a +5% peak a free short keeps 30% of its peak gain", "adaptive", False),
+    # 1.93 QUICK BREAK-EVEN TEST (2026-12-15): L16 = the live bot 1.16.0 (SM9 + free shorts also keep the longs' ladder: 50% from +3%, 60% from +5%,
+    # 70% from +10%, 80/85/90% from +20/35/60%). L16Q* = L16 + once ANY position (long or short) has been +N% at its best, its stop moves to +0.2%.
+    ("L16", "Live 1.16.0: SM9 + free shorts also keep the longs' profit ladder (50% from +3% ... 90% from +60%)", "adaptive", False),
+    ("L16Q15", "L16 + quick break-even: any position that has been +1.5% gets its stop at +0.2%", "adaptive", False),
+    ("L16Q2", "L16 + quick break-even: any position that has been +2% gets its stop at +0.2% (the proposed 1.17.0)", "adaptive", False),
+    ("L16Q25", "L16 + quick break-even: any position that has been +2.5% gets its stop at +0.2%", "adaptive", False),
     ("F25SL10", "F25BE15 + ramp: the free-short stop slides from -4% towards +0.5% as the peak climbs, reaching +0.5% at a +10.5% peak (10-point leash)", "adaptive", False),
     ("F25SL12", "F25BE15 + ramp: the free-short stop slides from -4% towards +0.5% as the peak climbs, reaching +0.5% at a +12.5% peak (12-point leash)", "adaptive", False),
     ("F25FX1", "F25BE15 + crowded-short exit: a short up +5% or more closes when its coin's funding the day before was -0.002%/h or lower (shorts paying)", "adaptive", False),
@@ -656,6 +669,13 @@ BOOK_OPTIONS["SM9X1"] = {**BOOK_OPTIONS["SM9B12"], "sqz_exit": _SQ}
 BOOK_OPTIONS["SM9X2"] = {**BOOK_OPTIONS["SM9B12"], "free_fade": True}
 BOOK_OPTIONS["SM9X3"] = {**BOOK_OPTIONS["SM9B12"], "sqz_exit": _SQ, "free_fade": True}
 BOOK_OPTIONS["SM9X4"] = {**BOOK_OPTIONS["SM9"], "free_fade": True}
+# 1.92: SM9 with an earlier break-even step (+5 / +6%) or a light "keep N% of the peak" lock on free shorts (from a +8% or +5% peak)
+BOOK_OPTIONS.update({f"SM9B{n}": {**BOOK_OPTIONS["SM9"], "free_be": {"start": n / 100, "lock": 0.005}} for n in (5, 6)})
+BOOK_OPTIONS.update({f"SM9K{k}": {**BOOK_OPTIONS["SM9"], "free_keep": {"start": 0.08, "keep": k / 100}} for k in (30, 40, 50)})
+BOOK_OPTIONS["SM9K5"] = {**BOOK_OPTIONS["SM9"], "free_keep": {"start": 0.05, "keep": 0.30}}
+# 1.93: L16 = live 1.16.0; L16Q* = + quick break-even on every position
+BOOK_OPTIONS["L16"] = {**BOOK_OPTIONS["SM9"], "free_lock_tiers": True}
+BOOK_OPTIONS.update({f"L16Q{c}": {**BOOK_OPTIONS["L16"], "quick_be": {"start": v, "lock": 0.002}} for c, v in (("15", 0.015), ("2", 0.02), ("25", 0.025))})
 # 1.83: after BIGTIME (peak +16.6%, closed -0.92% when the stop slipped). BL = the +15% step moves the stop to +3% / +5% instead of +0.5%.
 # SB15 = bank half at +15% on top of the live break-even step. Add "@1" to any code in robust_books (e.g. F25BE15@1) to charge 1% slippage on every stop fill.
 BOOK_OPTIONS.update({f"F25BL{n}": {**BOOK_OPTIONS["F25BE15"], "free_be": {"start": 0.15, "lock": n / 100}} for n in (3, 5)})
@@ -1119,6 +1139,19 @@ def lock_label(book):
 
 
 def set_lock_stop(book, p, high, low, hours=1.0):
+    """1.93 wrapper: the normal lock (below), then the quick break-even step (book["quick_be"]) on every position, the tighter stop wins."""
+    _set_lock_stop_core(book, p, high, low, hours)
+    qb = book.get("quick_be")
+    if not qb:
+        return
+    long_ = p["side"] == "LONG"
+    peak = (p["peak_px"] / p["entry"] - 1) if long_ else (1 - p["peak_px"] / p["entry"])
+    if peak >= qb["start"]:
+        be = p["entry"] * (1 + qb["lock"]) if long_ else p["entry"] * (1 - qb["lock"])
+        p["stop"] = be if p["stop"] is None else (max(p["stop"], be) if long_ else min(p["stop"], be))
+
+
+def _set_lock_stop_core(book, p, high, low, hours=1.0):
     """Raise the position's peak with a candle's high (long) / low (short) and move the profit-lock stop to match."""
     trail = book.get("trail")
     if trail and not p.get("atr"):
@@ -1171,6 +1204,13 @@ def set_lock_stop(book, p, high, low, hours=1.0):
             fld = book.get("free_leash")                                 # 1.80: trailing stop N points behind the peak, may go above break-even
             if fld and gain >= fld["start"]:
                 fl = max(fl if fl is not None else -9.0, gain - fld["lead"])
+            if book.get("free_lock_tiers") and book.get("lock_tiers"):  # 1.93: live 1.16.0, free shorts also keep the longs' ladder
+                lt = lock_floor(gain, book["lock_tiers"])
+                if lt is not None:
+                    fl = max(fl if fl is not None else -9.0, lt)
+            fk = book.get("free_keep")                                   # 1.92: keep a share of the peak gain from a set peak
+            if fk and gain >= fk["start"]:
+                fl = max(fl if fl is not None else -9.0, gain * fk["keep"])
             fb, fn = book.get("free_be"), book.get("free_net")          # 1.75
             if fb and gain >= fb["start"]:
                 fl = max(fl or 0.0, fb["lock"])
