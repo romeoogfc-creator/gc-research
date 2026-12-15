@@ -150,7 +150,7 @@ TOP_OI50 = set()                       # 1.84: today's top 50 by open interest (
 LARGE_CAPS = set()                     # the top 100 of the wide universe by dollar volume (filled when data loads)
 STRATEGY_ID = "TR-GC-Equities-LS-15" if STOCKS else "TR-GC-Crypto-LS-15"
 BENCH = "SPY" if STOCKS else "BTC"      # market filter for bear shorts + buy & hold comparison
-ENGINE_VERSION = "GC-PAPER-1.94"
+ENGINE_VERSION = "GC-PAPER-1.95"
 MODE = os.getenv("MODE", "paper").strip().lower()
 # "730" = the last 730 days. "730-365" = from 730 days ago up to 365 days ago (a hold-out check on the older year).
 _BD = (os.getenv("BACKTEST_DAYS", "365") or "365").replace(" ", "")
@@ -383,6 +383,9 @@ BOOKS = [
     ("SM9BR", "SM9 + BTC bounce guard: while BTC's last close is above the day before's high, free shorts up +10% keep 80% of the peak", "adaptive", False),
     ("SM9W15", "SM9 + wide trail: from a +15% peak a free short keeps 50% of its peak gain", "adaptive", False),
     ("SM9SQ", "SM9 + volume spike: a free short that has been +5% closes on a 1h green candle of +2% on 2x volume closing near its high", "adaptive", False),
+    # 1.95 LATE VOLUME SPIKE (2026-12-15): SQ only once the free short has peaked at +15% / +20% (protect the big runners' gains, leave small ones alone)
+    ("SM9SQ15", "SM9SQ, but only after a +15% peak", "adaptive", False),
+    ("SM9SQ20", "SM9SQ, but only after a +20% peak", "adaptive", False),
     ("F25SL10", "F25BE15 + ramp: the free-short stop slides from -4% towards +0.5% as the peak climbs, reaching +0.5% at a +10.5% peak (10-point leash)", "adaptive", False),
     ("F25SL12", "F25BE15 + ramp: the free-short stop slides from -4% towards +0.5% as the peak climbs, reaching +0.5% at a +12.5% peak (12-point leash)", "adaptive", False),
     ("F25FX1", "F25BE15 + crowded-short exit: a short up +5% or more closes when its coin's funding the day before was -0.002%/h or lower (shorts paying)", "adaptive", False),
@@ -689,6 +692,7 @@ BOOK_OPTIONS["SM9M2"] = {**BOOK_OPTIONS["SM9"], "mom_exit": {"after": 0.08, "day
 BOOK_OPTIONS["SM9BR"] = {**BOOK_OPTIONS["SM9"], "relief_guard": {"start": 0.10, "keep": 0.80}}
 BOOK_OPTIONS["SM9W15"] = {**BOOK_OPTIONS["SM9"], "free_keep": {"start": 0.15, "keep": 0.50}}
 BOOK_OPTIONS["SM9SQ"] = {**BOOK_OPTIONS["SM9"], "sqz_exit": {"after_gain": 0.05, "close_in_top": 0.3, "vol_mult": 2.0, "rise": 0.02}}
+BOOK_OPTIONS.update({f"SM9SQ{n}": {**BOOK_OPTIONS["SM9"], "sqz_exit": {**BOOK_OPTIONS["SM9SQ"]["sqz_exit"], "after_gain": n / 100}} for n in (15, 20)})
 BOOK_OPTIONS.update({f"L16Q{c}": {**BOOK_OPTIONS["L16"], "quick_be": {"start": v, "lock": 0.002}} for c, v in (("15", 0.015), ("2", 0.02), ("25", 0.025))})
 # 1.83: after BIGTIME (peak +16.6%, closed -0.92% when the stop slipped). BL = the +15% step moves the stop to +3% / +5% instead of +0.5%.
 # SB15 = bank half at +15% on top of the live break-even step. Add "@1" to any code in robust_books (e.g. F25BE15@1) to charge 1% slippage on every stop fill.
