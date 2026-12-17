@@ -150,7 +150,7 @@ TOP_OI50 = set()                       # 1.84: today's top 50 by open interest (
 LARGE_CAPS = set()                     # the top 100 of the wide universe by dollar volume (filled when data loads)
 STRATEGY_ID = "TR-GC-Equities-LS-15" if STOCKS else "TR-GC-Crypto-LS-15"
 BENCH = "SPY" if STOCKS else "BTC"      # market filter for bear shorts + buy & hold comparison
-ENGINE_VERSION = "GC-PAPER-1.95"
+ENGINE_VERSION = "GC-PAPER-1.96"
 MODE = os.getenv("MODE", "paper").strip().lower()
 # "730" = the last 730 days. "730-365" = from 730 days ago up to 365 days ago (a hold-out check on the older year).
 _BD = (os.getenv("BACKTEST_DAYS", "365") or "365").replace(" ", "")
@@ -161,6 +161,7 @@ BACKTEST_SKIP_DAYS = int(_BD.split("-")[1]) if "-" in _BD else 0
 FUNDING = os.getenv("FUNDING", "on").strip().lower() != "off"
 FUNDING_COINS = int(os.getenv("FUNDING_COINS", "12") or 12)
 FUNDING_DAY = {}                       # day -> average hourly funding rate (positive = longs pay shorts)
+FUNDING_COIN_H = {}                    # 1.96: coin -> {hour number (ms // 3600000): hourly funding rate} (SM9FS books only)
 FUNDING_COIN = {}                      # 1.78: coin -> day -> average hourly funding rate of THAT coin (only loaded for the FX / FE books)
 FUNDING_NOTE = ""
 STATE_FILE = "gc_paper_state.json"
@@ -386,6 +387,32 @@ BOOKS = [
     # 1.95 LATE VOLUME SPIKE (2026-12-15): SQ only once the free short has peaked at +15% / +20% (protect the big runners' gains, leave small ones alone)
     ("SM9SQ15", "SM9SQ, but only after a +15% peak", "adaptive", False),
     ("SM9SQ20", "SM9SQ, but only after a +20% peak", "adaptive", False),
+    # 1.96 NEW EXIT IDEAS FOR FREE SHORTS (2026-12-17, Claude + Gemini). All close the WHOLE position. Close-based exits (marked 🧪) pay the
+    # same @ slippage as stop fills. Run with backtest_days 200, start_nav 59. Each idea comes with neighbour values.
+    ("SM9BT3", "SM9 + BTC-bounce lock: free short past +8% keeps 50% of its peak while BTC's last close is above its 3-day average", "adaptive", False),
+    ("SM9BT5", "SM9BT3, but BTC above its 5-day average", "adaptive", False),
+    ("SM9BT3K70", "SM9BT3, but keeps 70% of the peak", "adaptive", False),
+    ("SM9ST36", "SM9 + stalled gain: free short past +10% with no new low for 36h keeps 50% of its peak", "adaptive", False),
+    ("SM9ST48", "SM9 + stalled gain: same, no new low for 48h", "adaptive", False),
+    ("SM9ST72", "SM9 + stalled gain: same, no new low for 72h", "adaptive", False),
+    ("SM9P8", "SM9 + profit step: free short that has been +8% gets its stop at +3%", "adaptive", False),
+    ("SM9P10", "SM9 + profit step: free short that has been +10% gets its stop at +3%", "adaptive", False),
+    ("SM9P12", "SM9 + profit step: free short that has been +12% gets its stop at +3%", "adaptive", False),
+    ("SM9FS75", "SM9 + funding squeeze: peak +8..15%, coin's 6h funding <= -0.0075%/h and close 3% off the low -> close (needs per-coin funding, slow)", "adaptive", False),
+    ("SM9FS10", "SM9FS75, funding <= -0.010%/h", "adaptive", False),
+    ("SM9FS15", "SM9FS75, funding <= -0.015%/h", "adaptive", False),
+    ("SM9DC5", "SM9 + BTC decoupling: peak +8..15%, open 24h+, coin up 3%+ in 24h, 5+ points better than BTC, BTC <= +1%, still +1% -> close", "adaptive", False),
+    ("SM9DC6", "SM9DC5 with a 6-point gap", "adaptive", False),
+    ("SM9DC8", "SM9DC5 with an 8-point gap", "adaptive", False),
+    ("SM9HV20", "SM9 + volume reclaim: peak +8..15%, green 1h candle on 2x median volume gives back half the gain, next hour holds -> close", "adaptive", False),
+    ("SM9HV25", "SM9HV20 with 2.5x volume", "adaptive", False),
+    ("SM9HV30", "SM9HV20 with 3x volume", "adaptive", False),
+    ("SM9SD36", "SM9 + stale drift: peak +8..15%, no new low for 36h, close in top half of 48h range, last 12h volume 1.25x the 36h before -> close", "adaptive", False),
+    ("SM9SD48", "SM9SD36, no new low for 48h", "adaptive", False),
+    ("SM9SD60", "SM9SD36, no new low for 60h", "adaptive", False),
+    ("SM9AT18", "SM9 + daily ATR trail: peak +8%+, daily close above (lowest low + 1.8 x ATR14), only once that level is under entry +4% -> close", "adaptive", False),
+    ("SM9AT20", "SM9AT18 with 2.0 x ATR", "adaptive", False),
+    ("SM9AT25", "SM9AT18 with 2.5 x ATR", "adaptive", False),
     ("F25SL10", "F25BE15 + ramp: the free-short stop slides from -4% towards +0.5% as the peak climbs, reaching +0.5% at a +10.5% peak (10-point leash)", "adaptive", False),
     ("F25SL12", "F25BE15 + ramp: the free-short stop slides from -4% towards +0.5% as the peak climbs, reaching +0.5% at a +12.5% peak (12-point leash)", "adaptive", False),
     ("F25FX1", "F25BE15 + crowded-short exit: a short up +5% or more closes when its coin's funding the day before was -0.002%/h or lower (shorts paying)", "adaptive", False),
@@ -693,6 +720,18 @@ BOOK_OPTIONS["SM9BR"] = {**BOOK_OPTIONS["SM9"], "relief_guard": {"start": 0.10, 
 BOOK_OPTIONS["SM9W15"] = {**BOOK_OPTIONS["SM9"], "free_keep": {"start": 0.15, "keep": 0.50}}
 BOOK_OPTIONS["SM9SQ"] = {**BOOK_OPTIONS["SM9"], "sqz_exit": {"after_gain": 0.05, "close_in_top": 0.3, "vol_mult": 2.0, "rise": 0.02}}
 BOOK_OPTIONS.update({f"SM9SQ{n}": {**BOOK_OPTIONS["SM9"], "sqz_exit": {**BOOK_OPTIONS["SM9SQ"]["sqz_exit"], "after_gain": n / 100}} for n in (15, 20)})
+# 1.96 (see the catalog). A/B lock levels only ever rise (ratchet in p["xl"]).
+BOOK_OPTIONS.update({c: {**BOOK_OPTIONS["SM9"], "btc_lock": {"start": 0.08, "n": n, "keep": k}} for c, n, k in (("SM9BT3", 3, 0.5), ("SM9BT5", 5, 0.5), ("SM9BT3K70", 3, 0.7))})
+BOOK_OPTIONS.update({f"SM9ST{h}": {**BOOK_OPTIONS["SM9"], "stall_lock": {"start": 0.10, "hours": h, "keep": 0.5}} for h in (36, 48, 72)})
+BOOK_OPTIONS.update({f"SM9P{n}": {**BOOK_OPTIONS["SM9"], "free_be": {"start": n / 100, "lock": 0.03}} for n in (8, 10, 12)})
+_ZONE = {"lo": 0.08, "hi": 0.15}
+BOOK_OPTIONS.update({c: {**BOOK_OPTIONS["SM9"], "fund_sq": {**_ZONE, "rate": r, "bounce": 0.03, "hours": 6}}
+                     for c, r in (("SM9FS75", -0.000075), ("SM9FS10", -0.0001), ("SM9FS15", -0.00015))})
+BOOK_OPTIONS.update({f"SM9DC{n}": {**BOOK_OPTIONS["SM9"], "decouple": {**_ZONE, "spread": n / 100, "alt_min": 0.03, "btc_max": 0.01, "min_pnl": 0.01, "min_hours": 24}}
+                     for n in (5, 6, 8)})
+BOOK_OPTIONS.update({f"SM9HV{n}": {**BOOK_OPTIONS["SM9"], "vol_reclaim": {**_ZONE, "vol_mult": n / 10}} for n in (20, 25, 30)})
+BOOK_OPTIONS.update({f"SM9SD{h}": {**BOOK_OPTIONS["SM9"], "stale_drift": {**_ZONE, "hours": h, "vol_ratio": 1.25}} for h in (36, 48, 60)})
+BOOK_OPTIONS.update({f"SM9AT{n}": {**BOOK_OPTIONS["SM9"], "atr_chand": {"start": 0.08, "k": n / 10, "max_loss": 0.04}} for n in (18, 20, 25)})
 BOOK_OPTIONS.update({f"L16Q{c}": {**BOOK_OPTIONS["L16"], "quick_be": {"start": v, "lock": 0.002}} for c, v in (("15", 0.015), ("2", 0.02), ("25", 0.025))})
 # 1.83: after BIGTIME (peak +16.6%, closed -0.92% when the stop slipped). BL = the +15% step moves the stop to +3% / +5% instead of +0.5%.
 # SB15 = bank half at +15% on top of the live break-even step. Add "@1" to any code in robust_books (e.g. F25BE15@1) to charge 1% slippage on every stop fill.
@@ -919,6 +958,19 @@ def btc_relief(book, data, day):
     return bool(pb and pp and pb.get("valid") and pb["c"] > pp["h"])
 
 
+def btc_above_avg(book, data, day):
+    """1.96 BT books: BTC's last close (as of the PREVIOUS day) is above the average of its last n closes."""
+    bl = book.get("btc_lock")
+    b = data.get(BENCH, {}).get(day)
+    x = b.get("_prev") if b else None
+    if not bl or not x or not x.get("valid"):
+        return False
+    last, closes = x["c"], []
+    while x is not None and len(closes) < bl["n"]:
+        closes.append(x["c"]); x = x.get("_prev")
+    return len(closes) == bl["n"] and last > sum(closes) / bl["n"]
+
+
 def strong_uptrend(book, data, day):
     """1.63: is BTC more than bull_half['pct'] ABOVE its filter as of the PREVIOUS daily close?"""
     b = data.get(BENCH, {}).get(day)
@@ -1131,7 +1183,7 @@ def close_position(book, coin, px, date, reason, log):
     slip = book.get("stop_slip")                              # 1.83: stop orders are market orders and can fill past their level (BIGTIME 2026-11-27: -1.4%)
     if book.get("stop_slip_tier"):                            # 1.84: smaller for the liquid top 50, larger for ranks 51-100
         slip = book["stop_slip_tier"]["top" if coin in TOP_OI50 else "rest"]
-    if slip and (reason.startswith(lock_label(book)) or reason.startswith(stop_label(book))):
+    if slip and (reason.startswith(lock_label(book)) or reason.startswith(stop_label(book)) or reason.startswith("🧪")):
         px = px * (1 + slip) if p["side"] == "SHORT" else px * (1 - slip)
     value = pos_value(p, px)
     fee = p["qty"] * px * fee_of(book, p)
@@ -1234,6 +1286,13 @@ def _set_lock_stop_core(book, p, high, low, hours=1.0):
                 fl = max(fl or 0.0, fb["lock"])
             if fn and gain >= fn["start"] and gain - fn["cap"] > 0:
                 fl = max(fl or 0.0, gain - fn["cap"])
+            bl, sl = book.get("btc_lock"), book.get("stall_lock")       # 1.96 A / B: once set, the level only rises
+            if bl and book.get("_btc_up") and gain >= bl["start"]:
+                p["xl"] = max(p.get("xl", -9.0), gain * bl["keep"])
+            if sl and gain >= sl["start"] and p.get("calm_h", 0.0) >= sl["hours"]:
+                p["xl"] = max(p.get("xl", -9.0), gain * sl["keep"])
+        if p.get("xl") is not None:
+            fl = max(fl if fl is not None else -9.0, p["xl"])
         p["stop"] = None if fl is None else p["entry"] * (1 - fl)
         ft = book.get("free_trail")
         if ft and free_floor(book, p):                        # 1.69: ATR trailing stop for free-running shorts (only ever tightens)
@@ -1317,6 +1376,84 @@ def squeeze_hit(book, p, k):
     if rng <= 0 or (k["h"] - k["c"]) > sq["close_in_top"] * rng or (k["c"] - k["o"]) / k["o"] < sq["rise"]:
         return False
     return not (sq.get("vol_mult") and not (k.get("va") and k.get("v", 0) >= sq["vol_mult"] * k["va"]))
+
+
+def hourly_exit_196(book, p, coin, k):
+    """1.96 hourly close-based exits for a FREE short (Gemini's rules 1-4). Returns a reason (starts with 🧪 so it pays the @ slippage) or None.
+    Each acts only while the short's best gain so far is in [lo, hi) (above hi the +15% break-even step already protects it)."""
+    if p["side"] != "SHORT":
+        return None
+    peak = 1 - p["peak_px"] / p["entry"]
+    pnl = 1 - k["c"] / p["entry"]
+    fs = book.get("fund_sq")
+    if fs and fs["lo"] <= peak < fs["hi"] and k["c"] >= p["peak_px"] * (1 + fs["bounce"]):
+        f = funding_6h(coin, k["t"], fs["hours"])
+        if f is not None and f <= fs["rate"]:
+            return f"🧪 Funding squeeze ({fs['hours']}h funding {f * 100:+.4f}%/h, {(k['c'] / p['peak_px'] - 1) * 100:+.1f}% off the low, peak +{peak * 100:.1f}%)"
+    dc = book.get("decouple")
+    if (dc and dc["lo"] <= peak < dc["hi"] and p.get("h_open", 0.0) >= dc["min_hours"] and pnl >= dc["min_pnl"]
+            and k.get("r24") is not None and k.get("btc_r24") is not None and k["r24"] >= dc["alt_min"]
+            and k["btc_r24"] <= dc["btc_max"] and k["r24"] - k["btc_r24"] >= dc["spread"]):
+        return f"🧪 Decoupled from BTC (coin {k['r24'] * 100:+.1f}% vs BTC {k['btc_r24'] * 100:+.1f}% in 24h, peak +{peak * 100:.1f}%)"
+    hv = book.get("vol_reclaim")
+    if hv:
+        mid = p.pop("hv_mid", None)                           # a trigger candle last hour: this hour must hold above its body midpoint
+        if mid is not None and hv["lo"] <= peak < hv["hi"] and k["c"] > mid:
+            return f"🧪 Volume reclaim held (half the gain given back on {p.pop('hv_x', 0):.1f}x volume, peak +{peak * 100:.1f}%)"
+        p.pop("hv_x", None)
+        if (hv["lo"] <= peak < hv["hi"] and k["c"] > k["o"] and k["c"] >= p["entry"] * (1 - 0.5 * peak)
+                and k.get("med24") and k["v"] >= hv["vol_mult"] * k["med24"]):
+            p["hv_mid"], p["hv_x"] = (k["o"] + k["c"]) / 2, k["v"] / k["med24"]
+    sd = book.get("stale_drift")
+    if (sd and sd["lo"] <= peak < sd["hi"] and p.get("calm_h", 0.0) >= sd["hours"] and k.get("hh48") is not None
+            and k["c"] > (k["hh48"] + k["ll48"]) / 2 and k.get("v36") and k["v12"] >= sd["vol_ratio"] * k["v36"]):
+        return f"🧪 Stale drift ({p['calm_h']:.0f}h without a new low, volume {k['v12'] / k['v36']:.2f}x, peak +{peak * 100:.1f}%)"
+    return None
+
+
+def atr_chand_hit(book, p, b):
+    """1.96 AT books: daily close-only chandelier for a FREE short that has been up `start`. Level = lowest low since entry + k x daily ATR14,
+    only ever lowered, ignored while it is at or above entry +max_loss (the -4% stop is tighter there). Returns a reason or None."""
+    ac = book.get("atr_chand")
+    if not ac or p["side"] != "SHORT" or not free_floor(book, p) or p.get("opened") == b.get("date") or not b.get("atr"):
+        return None
+    if 1 - p["peak_px"] / p["entry"] < ac["start"]:
+        return None
+    lvl = p["peak_px"] + ac["k"] * b["atr"]
+    p["ach"] = lvl if p.get("ach") is None else min(p["ach"], lvl)
+    if p["ach"] >= p["entry"] * (1 + ac["max_loss"]) or b["c"] <= p["ach"]:
+        return None
+    return f"🧪 ATR trail (daily close {b['c']:.6g} above {p['ach']:.6g} = low + {ac['k']:g} ATR)"
+
+
+def funding_6h(coin, t_ms, hours=6):
+    """1.96: mean hourly funding of `coin` over the `hours` settlements up to this hourly candle's close, or None (needs 3+ of them)."""
+    fh = FUNDING_COIN_H.get(coin)
+    if not fh:
+        return None
+    h_close = int(t_ms // 3600000) + 1
+    v = [fh[h] for h in range(h_close - hours + 1, h_close + 1) if h in fh]
+    return sum(v) / len(v) if len(v) >= min(3, hours) else None
+
+
+def add_hourly_extras(out):
+    """1.96: per hourly candle: 24h return (r24) and BTC's (btc_r24), median volume of the 24 candles before (med24), 48-candle high / low
+    (hh48 / ll48), mean volume of the last 12 candles (v12) and of the 36 before them (v36)."""
+    for coin, by_day in out.items():
+        bars = [k for d in sorted(by_day) for k in by_day[d]]
+        vols = [k["v"] for k in bars]
+        for i, k in enumerate(bars):
+            k["r24"] = k["c"] / bars[i - 24]["c"] - 1 if i >= 24 and bars[i - 24]["c"] else None
+            k["med24"] = float(np.median(vols[i - 24:i])) if i >= 24 else None
+            if i >= 47:
+                win = bars[i - 47:i + 1]
+                k["hh48"], k["ll48"] = max(x["h"] for x in win), min(x["l"] for x in win)
+                k["v12"], k["v36"] = sum(vols[i - 11:i + 1]) / 12, sum(vols[i - 47:i - 11]) / 36
+    btc = {k["t"]: k["r24"] for d in out.get("BTC", {}).values() for k in d}
+    for by_day in out.values():
+        for d in by_day.values():
+            for k in d:
+                k["btc_r24"] = btc.get(k["t"])
 
 
 def knife_hit(book, p, k):
@@ -1552,6 +1689,7 @@ def step_day(book, day, data, ranked, btc_down, drift_exits, log, skips, data4h=
         book["_vol_mult"] = vol_mult(book, data, day)
         book["_bounce"] = btc_bounce(book, data, day)
         book["_relief"] = btc_relief(book, data, day)
+        book["_btc_up"] = btc_above_avg(book, data, day)
     if book.get("crash_slots"):
         cs, base = book["crash_slots"], BOOK_OPTIONS["AB2H"]
         book["max_pos"] = cs["max_pos"] if book.get("_strong_down") else base["max_pos"]
@@ -1655,6 +1793,12 @@ def step_day(book, day, data, ranked, btc_down, drift_exits, log, skips, data4h=
                                       f"💵 Banked half at +{book['free_half']['at']*100:.0f}% (free short)", log)
                     ladder_exec(book, p, c, k["o"], k["l"], day, log)
                     set_lock_stop(book, p, k["h"], k["l"], INTERVAL_HOURS.get(iv, 4.0))    # this candle's high/low raises the peak, stop moves up
+                    p["h_open"] = p.get("h_open", 0.0) + INTERVAL_HOURS.get(iv, 4.0)
+                    why96 = hourly_exit_196(book, p, c, k) if free and iv == "1h" else None
+                    if why96:
+                        close_position(book, c, k["c"], day, why96, log)
+                        exited.add(c)
+                        break
                     if free and squeeze_hit(book, p, k):
                         close_position(book, c, k["c"], day, f"🗜️ Squeeze (1h green candle {(k['c']/k['o']-1)*100:+.1f}% on {k['v']/k['va']:.1f}x volume, closed near the high)", log)
                         exited.add(c)
@@ -1779,6 +1923,9 @@ def step_day(book, day, data, ranked, btc_down, drift_exits, log, skips, data4h=
             exited.add(c)
         elif b["c"] <= SHORT_TP_RATIO * p["entry"]:
             close_position(book, c, b["c"], day, "Take profit (-35%)", log)
+            exited.add(c)
+        elif atr_chand_hit(book, p, b):
+            close_position(book, c, b["c"], day, atr_chand_hit(book, p, b), log)
             exited.add(c)
         elif sign_exit(book, p, b):
             close_position(book, c, b["c"], day, sign_exit(book, p, b), log)
@@ -2535,6 +2682,8 @@ def load_hourly(info, coins, history_days, codes):
     DATA_IV.clear()
     if not STOCKS and any(BOOK_OPTIONS.get(c, {}).get("lock_interval") == "1h" for c in codes):
         DATA_1H.update(fetch_intraday(info, coins, history_days, "1h"))
+        if any(BOOK_OPTIONS.get(c, {}).get(o) for c in codes for o in ("decouple", "vol_reclaim", "stale_drift")):
+            add_hourly_extras(DATA_1H)                        # 1.96
     for iv in ("30m", "2h"):                                  # 1.81: timing books; Hyperliquid keeps the last 5000 candles (30m = ~104 days, 2h = ~416 days)
         if not STOCKS and any(BOOK_OPTIONS.get(c, {}).get("lock_interval") == iv for c in codes):
             DATA_IV[iv] = fetch_intraday(info, coins, history_days, iv)
@@ -2599,7 +2748,9 @@ def load_funding_coins(info, universe, days, codes):
     ~2.4 s per coin for 2 years, so roughly 2.5 hours for 100 coins. A coin that fails to load simply gives those books no signal."""
     global FUNDING_NOTE
     FUNDING_COIN.clear()
-    if STOCKS or not FUNDING or not days or not any(BOOK_OPTIONS.get(c, {}).get("fund_exit") or BOOK_OPTIONS.get(c, {}).get("fund_entry") for c in codes):
+    FUNDING_COIN_H.clear()
+    hourly = any(BOOK_OPTIONS.get(c, {}).get("fund_sq") for c in codes)     # 1.96 SM9FS books keep every hourly rate
+    if STOCKS or not FUNDING or not days or not (hourly or any(BOOK_OPTIONS.get(c, {}).get("fund_exit") or BOOK_OPTIONS.get(c, {}).get("fund_entry") for c in codes)):
         return
     start0 = int(datetime.strptime(days[0], "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp() * 1000) - 3 * 86400000
     end_ms = int(datetime.strptime(days[-1], "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp() * 1000) + 2 * 86400000
@@ -2621,6 +2772,8 @@ def load_funding_coins(info, universe, days, codes):
             for r in res:
                 d = datetime.fromtimestamp(int(r["time"]) / 1000, timezone.utc).strftime("%Y-%m-%d")
                 per_day.setdefault(d, []).append(float(r["fundingRate"]))
+                if hourly:
+                    FUNDING_COIN_H.setdefault(coin, {})[int(round(int(r["time"]) / 3600000))] = float(r["fundingRate"])
             rows += len(res)
             start = int(res[-1]["time"]) + 1
             if len(res) < 2:
