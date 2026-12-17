@@ -130,6 +130,7 @@ import json
 import math
 import time
 import random
+import bisect
 import smtplib
 from datetime import datetime, timedelta, timezone
 from email.mime.multipart import MIMEMultipart
@@ -150,7 +151,7 @@ TOP_OI50 = set()                       # 1.84: today's top 50 by open interest (
 LARGE_CAPS = set()                     # the top 100 of the wide universe by dollar volume (filled when data loads)
 STRATEGY_ID = "TR-GC-Equities-LS-15" if STOCKS else "TR-GC-Crypto-LS-15"
 BENCH = "SPY" if STOCKS else "BTC"      # market filter for bear shorts + buy & hold comparison
-ENGINE_VERSION = "GC-PAPER-1.96"
+ENGINE_VERSION = "GC-PAPER-1.97"
 MODE = os.getenv("MODE", "paper").strip().lower()
 # "730" = the last 730 days. "730-365" = from 730 days ago up to 365 days ago (a hold-out check on the older year).
 _BD = (os.getenv("BACKTEST_DAYS", "365") or "365").replace(" ", "")
@@ -160,6 +161,8 @@ BACKTEST_SKIP_DAYS = int(_BD.split("-")[1]) if "-" in _BD else 0
 # market average from FUNDING_COINS coins spread across the universe (hourly fundingHistory, ~2.4 s per request).
 FUNDING = os.getenv("FUNDING", "on").strip().lower() != "off"
 FUNDING_COINS = int(os.getenv("FUNDING_COINS", "12") or 12)
+# 1.97: a FIXED funding sample, so every run is charged the same market funding (the old pick moved with the open-interest ranking)
+FUNDING_SAMPLE = [c.strip().upper() for c in os.getenv("FUNDING_SAMPLE", "ETH,SOL,XRP,DOGE,BNB,ADA,AVAX,LINK,SUI,LTC,HYPE,ENA").split(",") if c.strip()]
 FUNDING_DAY = {}                       # day -> average hourly funding rate (positive = longs pay shorts)
 FUNDING_COIN_H = {}                    # 1.96: coin -> {hour number (ms // 3600000): hourly funding rate} (SM9FS books only)
 FUNDING_COIN = {}                      # 1.78: coin -> day -> average hourly funding rate of THAT coin (only loaded for the FX / FE books)
@@ -413,6 +416,11 @@ BOOKS = [
     ("SM9AT18", "SM9 + daily ATR trail: peak +8%+, daily close above (lowest low + 1.8 x ATR14), only once that level is under entry +4% -> close", "adaptive", False),
     ("SM9AT20", "SM9AT18 with 2.0 x ATR", "adaptive", False),
     ("SM9AT25", "SM9AT18 with 2.5 x ATR", "adaptive", False),
+    # 1.97 FINAL COMBOS (2026-12-17): the two best of 1.96 together, plus SD72 (neighbour of SD48)
+    ("SM9SD72", "SM9SD36, no new low for 72h", "adaptive", False),
+    ("SM9HV25SD48", "SM9 + volume reclaim (2.5x) + stale drift (48h)", "adaptive", False),
+    ("SM9HV25SD72", "SM9 + volume reclaim (2.5x) + stale drift (72h)", "adaptive", False),
+    ("SM9HV25AT20", "SM9 + volume reclaim (2.5x, hourly) + daily ATR trail (2.0x)", "adaptive", False),
     ("F25SL10", "F25BE15 + ramp: the free-short stop slides from -4% towards +0.5% as the peak climbs, reaching +0.5% at a +10.5% peak (10-point leash)", "adaptive", False),
     ("F25SL12", "F25BE15 + ramp: the free-short stop slides from -4% towards +0.5% as the peak climbs, reaching +0.5% at a +12.5% peak (12-point leash)", "adaptive", False),
     ("F25FX1", "F25BE15 + crowded-short exit: a short up +5% or more closes when its coin's funding the day before was -0.002%/h or lower (shorts paying)", "adaptive", False),
@@ -732,6 +740,10 @@ BOOK_OPTIONS.update({f"SM9DC{n}": {**BOOK_OPTIONS["SM9"], "decouple": {**_ZONE, 
 BOOK_OPTIONS.update({f"SM9HV{n}": {**BOOK_OPTIONS["SM9"], "vol_reclaim": {**_ZONE, "vol_mult": n / 10}} for n in (20, 25, 30)})
 BOOK_OPTIONS.update({f"SM9SD{h}": {**BOOK_OPTIONS["SM9"], "stale_drift": {**_ZONE, "hours": h, "vol_ratio": 1.25}} for h in (36, 48, 60)})
 BOOK_OPTIONS.update({f"SM9AT{n}": {**BOOK_OPTIONS["SM9"], "atr_chand": {"start": 0.08, "k": n / 10, "max_loss": 0.04}} for n in (18, 20, 25)})
+BOOK_OPTIONS["SM9SD72"] = {**BOOK_OPTIONS["SM9"], "stale_drift": {**_ZONE, "hours": 72, "vol_ratio": 1.25}}
+BOOK_OPTIONS["SM9HV25SD48"] = {**BOOK_OPTIONS["SM9HV25"], "stale_drift": BOOK_OPTIONS["SM9SD48"]["stale_drift"]}
+BOOK_OPTIONS["SM9HV25SD72"] = {**BOOK_OPTIONS["SM9HV25"], "stale_drift": BOOK_OPTIONS["SM9SD72"]["stale_drift"]}
+BOOK_OPTIONS["SM9HV25AT20"] = {**BOOK_OPTIONS["SM9HV25"], "atr_chand": BOOK_OPTIONS["SM9AT20"]["atr_chand"]}
 BOOK_OPTIONS.update({f"L16Q{c}": {**BOOK_OPTIONS["L16"], "quick_be": {"start": v, "lock": 0.002}} for c, v in (("15", 0.015), ("2", 0.02), ("25", 0.025))})
 # 1.83: after BIGTIME (peak +16.6%, closed -0.92% when the stop slipped). BL = the +15% step moves the stop to +3% / +5% instead of +0.5%.
 # SB15 = bank half at +15% on top of the live break-even step. Add "@1" to any code in robust_books (e.g. F25BE15@1) to charge 1% slippage on every stop fill.
@@ -1426,6 +1438,27 @@ def atr_chand_hit(book, p, b):
     return f"🧪 ATR trail (daily close {b['c']:.6g} above {p['ach']:.6g} = low + {ac['k']:g} ATR)"
 
 
+_FLAT_1H = {}
+
+
+def note_exit_197(book, coin, p, reason, t_after):
+    """1.97 diagnostics: after a 🧪 rule exit, what would the hourly candles have done next (up to 30 days)? "saved" = the -4% stop level
+    came first, "runner" = +20% (from entry) came first. A proxy that ignores the other SM9 exits (GC filter, lock)."""
+    if coin not in _FLAT_1H:
+        _FLAT_1H[coin] = [k for d in sorted(DATA_1H.get(coin, {})) for k in DATA_1H[coin][d]]
+    bars = _FLAT_1H[coin]
+    i = bisect.bisect_left([k["t"] for k in bars], t_after) if bars else 0
+    out = "open"
+    for k in bars[i:i + 720]:
+        if k["h"] >= p["entry"] * 1.04:
+            out = "saved"; break
+        if k["l"] <= p["entry"] * 0.80:
+            out = "runner"; break
+    d = book.setdefault("diag", {}).setdefault(reason[2:].split(" (")[0], {"closed": 0, "saved": 0, "runner": 0, "open": 0})
+    d["closed"] += 1
+    d[out] += 1
+
+
 def funding_6h(coin, t_ms, hours=6):
     """1.96: mean hourly funding of `coin` over the `hours` settlements up to this hourly candle's close, or None (needs 3+ of them)."""
     fh = FUNDING_COIN_H.get(coin)
@@ -1796,6 +1829,7 @@ def step_day(book, day, data, ranked, btc_down, drift_exits, log, skips, data4h=
                     p["h_open"] = p.get("h_open", 0.0) + INTERVAL_HOURS.get(iv, 4.0)
                     why96 = hourly_exit_196(book, p, c, k) if free and iv == "1h" else None
                     if why96:
+                        note_exit_197(book, c, p, why96, k["t"] + 3600000)
                         close_position(book, c, k["c"], day, why96, log)
                         exited.add(c)
                         break
@@ -1925,7 +1959,9 @@ def step_day(book, day, data, ranked, btc_down, drift_exits, log, skips, data4h=
             close_position(book, c, b["c"], day, "Take profit (-35%)", log)
             exited.add(c)
         elif atr_chand_hit(book, p, b):
-            close_position(book, c, b["c"], day, atr_chand_hit(book, p, b), log)
+            why = atr_chand_hit(book, p, b)
+            note_exit_197(book, c, p, why, int(datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp() * 1000) + 86400000)
+            close_position(book, c, b["c"], day, why, log)
             exited.add(c)
         elif sign_exit(book, p, b):
             close_position(book, c, b["c"], day, sign_exit(book, p, b), log)
@@ -2701,7 +2737,8 @@ def load_funding(info, universe, data, days):
         FUNDING_NOTE = "" if STOCKS else "Funding not modelled (FUNDING=off)."
         return
     step = max(1, len(universe) // FUNDING_COINS)
-    sample = [c for c in universe[::step] if c != BENCH][:FUNDING_COINS]
+    fixed = [c for c in FUNDING_SAMPLE if c in data and c != BENCH]
+    sample = fixed if len(fixed) >= 6 else [c for c in universe[::step] if c != BENCH][:FUNDING_COINS]
     start0 = int(datetime.strptime(days[0], "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp() * 1000) - 86400000
     end_ms = int(datetime.strptime(days[-1], "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp() * 1000) + 2 * 86400000
     per_day, got = {}, []
@@ -3037,6 +3074,9 @@ def run_robust(info):
     last = days[-1]
     prices = {c: data[c][last]["c"] for c in data if last in data[c]}
     results = {code: [] for code, *_ in specs}               # per run: (return %, worst drop %)
+    halves = {code: [] for code, *_ in specs}                # 1.97: per run (first-half return %, second-half return %)
+    diags = {code: {} for code, *_ in specs}                 # 1.97: rule exits summed over all runs
+    mid_day = days[len(days) // 2 - 1]
     for run in range(ROBUST_RUNS):
         order = list(universe)
         if run:
@@ -3047,11 +3087,18 @@ def run_robust(info):
                 step_day(book, day, data, order, btc_down[day], False, [], [], data4h)
             st = book_stats(book)
             results[code].append(((book_nav(book, prices) / book_start(book) - 1) * 100, st["mdd"]))
+            eq = dict(book["equity"])
+            if eq.get(mid_day) and book["equity"]:
+                halves[code].append(((eq[mid_day] / book_start(book) - 1) * 100, (book["equity"][-1][1] / eq[mid_day] - 1) * 100))
+            for kind, d in (book.get("diag") or {}).items():
+                tot = diags[code].setdefault(kind, {})
+                for key, v in d.items():
+                    tot[key] = tot.get(key, 0) + v
         print(f"run {run + 1}/{ROBUST_RUNS}: " + " | ".join(f"{c} {r[-1][0]:+.1f}%" for c, r in results.items()), flush=True)
     btc_curve = btc_buy_hold(data, days)
     btc_ret = btc_curve[-1][1] if btc_curve else 0.0
     ref = "Z4" if "Z4" in results else ("D" if "D" in results else None)
-    rows, summary = "", []
+    rows, summary, extra = "", [], []
     for code, name, *_ in specs:
         rets = [r for r, _ in results[code]]
         dds = [d for _, d in results[code]]
@@ -3063,7 +3110,14 @@ def run_robust(info):
                  f"<td>{float(np.median(dds)):.1f}%</td><td style='color:#b91c1c;'>{min(dds):.1f}%</td>"
                  f"<td>{sum(1 for r in rets if r > btc_ret)}/{len(rets)}</td>"
                  f"<td>{'—' if beat_ref is None else f'{beat_ref}/{len(rets)}'}</td></tr>")
-        summary.append(f"{code}: median {med:+.0f}% (worst {min(rets):+.0f}%, DD {min(dds):.0f}%)")
+        summary.append(f"{code}: median {med:+.1f}% (worst {min(rets):+.1f}%, DD {min(dds):.1f}%)")
+        if halves[code]:
+            extra.append(f"{code} halves: first {days[0]}..{mid_day} median {float(np.median([a for a, _ in halves[code]])):+.1f}%, "
+                           f"second median {float(np.median([b for _, b in halves[code]])):+.1f}%")
+        for kind, d in diags[code].items():
+            n = max(1, len(results[code]))
+            extra.append(f"{code} {kind}: {d['closed'] / n:.1f} closes/run -> later hit -4% (saved) {d['saved'] / n:.1f}, "
+                           f"later hit +20% (runner cut) {d['runner'] / n:.1f}, neither in 30d {d['open'] / n:.1f}")
     every = "".join(f"<div><b>{code}</b>: " + ", ".join(f"{r:+.0f}%" for r, _ in results[code]) + "</div>" for code, *_ in specs)
     title = f"{STRATEGY_ID} STABILITY CHECK — {len(days)} days from ${START_NAV:,.0f}, {ROBUST_RUNS} coin orders"
     html = f"""<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
@@ -3082,9 +3136,10 @@ def run_robust(info):
       {rows}</table></div>
     {f"<div style='background:#fee2e2;border:1px solid #fecaca;border-radius:6px;padding:8px;color:#991b1b;margin-top:10px;'>⚠️ Books not found in this gc_paper.py ({ENGINE_VERSION}): <b>{', '.join(unknown)}</b> — skipped. Is the newest gc_paper.py committed?</div>" if unknown else ""}
     {f"<div style='font-size:11px;color:#475569;margin-top:8px;'>💸 {FUNDING_NOTE}</div>" if FUNDING_NOTE else ""}
+    <div style="font-weight:700;margin-top:12px;">Halves and rule exits (1.97)</div><pre style="font-size:10px;white-space:pre-wrap;">{chr(10).join(extra)}</pre>
     <div style="font-weight:700;margin-top:12px;">Every run</div><div style="font-size:11px;color:#475569;">{every}</div>
   </div></div></body></html>"""
-    text = f"{title}\n" + "\n".join(summary)
+    text = f"{title}\n" + "\n".join(summary + extra)
     print(text, flush=True)
     send_email(f"🎲 {title} — " + " | ".join(summary), html, text, None)
 
